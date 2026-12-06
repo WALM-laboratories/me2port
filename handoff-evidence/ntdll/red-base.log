@@ -1,0 +1,67 @@
+M2	FILES	0	11
+M2	FILES	1	11
+M2	FILES	2	11
+M2	FILES	3	11
+M2	FILES	4	11
+M2	FILES	5	11
+M2	FILES	6	11
+M2	FILES	7	11
+M2	FILES	8	11
+M2	FILES	9	11
+M2	FILES	10	11
+M2	FILES	11	11
+[rt] msvcr80.dll: no HLE for KERNEL32.dll!CompareStringW
+[rt] loaded msvcr80.dll at 78130000 (2449 funcs, 161 imports, 0 from guest DLLs, 1 without HLE)
+[rt] loaded msvcp80.dll at 7c420000 (3327 funcs, 134 imports, 111 from guest DLLs, 0 without HLE)
+[rt] physxcudart_20.dll: no HLE for KERNEL32.dll!CompareStringW
+[rt] loaded physxcudart_20.dll at 12c00000 (2068 funcs, 77 imports, 0 from guest DLLs, 1 without HLE)
+[rt] loaded PhysXCore.dll at 12000000 (10225 funcs, 152 imports, 28 from guest DLLs, 0 without HLE)
+[rt] loaded PhysXCooking.dll at 12600000 (1306 funcs, 86 imports, 0 from guest DLLs, 0 without HLE)
+[rt] loaded PhysXLoader.dll at 10000000 (274 funcs, 75 imports, 0 from guest DLLs, 0 without HLE)
+[rt] loaded NxCooking.dll at 12800000 (1306 funcs, 86 imports, 0 from guest DLLs, 0 without HLE)
+[rt] loaded PhysXExtensions.dll at 12a00000 (505 funcs, 75 imports, 1 from guest DLLs, 0 without HLE)
+[rt] umbra.dll: no HLE for KERNEL32.dll!CompareStringW
+[rt] loaded umbra.dll at 12e00000 (1947 funcs, 89 imports, 0 from guest DLLs, 1 without HLE)
+[rt] MassEffect2.exe: no HLE for d3dx10_39.dll!D3DX10CompileFromMemory
+[rt] MassEffect2.exe: no HLE for d3dx10_39.dll!D3DX10CheckVersion
+[rt] MassEffect2.exe: no HLE for d3dx10_39.dll!D3DX10ReflectShader
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setTextureLayout@InputOptions@nvtt@@QAEXW4TextureType@2@HHH@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??1InputOptions@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setMipmapGeneration@InputOptions@nvtt@@QAEX_NH@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setGamma@InputOptions@nvtt@@QAEXMM@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?process@Compressor@nvtt@@QBE_NABUInputOptions@2@ABUCompressionOptions@2@ABUOutputOptions@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?enableCudaAcceleration@Compressor@nvtt@@QAEX_N@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??1Compressor@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??0Compressor@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setOutputHeader@OutputOptions@nvtt@@QAEX_N@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setErrorHandler@OutputOptions@nvtt@@QAEXPAUErrorHandler@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??1OutputOptions@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??0OutputOptions@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setNormalizeMipmaps@InputOptions@nvtt@@QAEX_N@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setConvertToNormalMap@InputOptions@nvtt@@QAEX_N@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setNormalMap@InputOptions@nvtt@@QAEX_N@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setColorWeights@CompressionOptions@nvtt@@QAEXMMMM@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setQuality@CompressionOptions@nvtt@@QAEXW4Quality@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setFormat@CompressionOptions@nvtt@@QAEXW4Format@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??1CompressionOptions@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??0CompressionOptions@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setWrapMode@InputOptions@nvtt@@QAEXW4WrapMode@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setOutputHandler@OutputOptions@nvtt@@QAEXPAUOutputHandler@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setAlphaMode@InputOptions@nvtt@@QAEXW4AlphaMode@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!?setFormat@InputOptions@nvtt@@QAEXW4InputFormat@2@@Z
+[rt] MassEffect2.exe: no HLE for nvtt.dll!??0InputOptions@nvtt@@QAE@XZ
+[rt] MassEffect2.exe: no HLE for d3dx9_39.dll!D3DXDebugMute
+[rt] MassEffect2.exe: no HLE for d3dx9_39.dll!D3DXDisassembleShader
+[rt] MassEffect2.exe: no HLE for d3dx9_39.dll!D3DXPreprocessShader
+[rt] MassEffect2.exe: no HLE for d3dx9_39.dll!D3DXCompileShader
+[rt] MassEffect2.exe: no HLE for binkw32.dll!_BinkSetPan@12
+[rt] MassEffect2.exe: no HLE for CRYPT32.dll!CryptProtectData
+[rt] MassEffect2.exe: no HLE for CRYPT32.dll!CryptUnprotectData
+[rt] loaded MassEffect2.exe at 00400000 (71702 funcs, 588 imports, 221 from guest DLLs, 35 without HLE)
+[rt] PhysXDevice.dll: no HLE for USER32.dll!EnumDisplayDevicesA
+[rt] PhysXDevice.dll: no HLE for ADVAPI32.dll!RegCreateKeyExA
+[rt] PhysXDevice.dll: no HLE for ADVAPI32.dll!RegSetValueExA
+[rt] loaded PhysXDevice.dll at 13700000 (209 funcs, 73 imports, 0 from guest DLLs, 3 without HLE)
+M2	IMPORT_AUDIT	11
+[hle] LoadLibraryA("NTDLL.DLL") -> 00000000 (further calls not logged)
+ntdll fixture:152: kernel("LoadLibraryA", 1, &ansi)
