@@ -25,9 +25,10 @@
 
 ### Task 1: Resolve ntdll and execute the real PhysXCore thread query
 
-- [ ] Add a red fixture that uses the actual guest `LoadLibraryA/W` and `GetProcAddress`; require the query export and execute it with the observed class 0, current-thread pseudo-handle and 28-byte result. Exercise the generated PhysXCore load helper and query consumers independently. Verify LastError/status and stack, guest PID/TID/TEB and length, failures, multiple guest threads, and existing `RtlUnwind` routing. Use a disposable Win32 fixture to establish disputed compatibility details.
-- [ ] In `source/startup/adapt_runtime.py` and focused compatibility code, provide a module-backed `ntdll.dll` HLE identity and the precise x86 `NtQueryInformationThread` contract. Reuse loader and thread state; route existing `RtlUnwind` to its present handler and verify static import precedence. Expose a reusable path for named HLE module exports in Task 2 without taking on generic Wine runtime work.
-- [ ] Run the focused fixture and standard/media build and startup tests. Record exact commands and review independently before Task 2.
+- [x] Add a red fixture that uses the actual guest `LoadLibraryA/W` and `GetProcAddress`; require the query export and execute it with the observed class 0, current-thread pseudo-handle and 28-byte result. Exercise the generated PhysXCore load helper and query consumers independently. Verify LastError/status and stack, guest PID/TID/TEB and length, failures, multiple guest threads, and existing `RtlUnwind` routing. Use a disposable Win32 fixture to establish disputed compatibility details.
+- [x] In `source/startup/adapt_runtime.py` and focused compatibility code, provide a module-backed `ntdll.dll` HLE identity and the precise x86 `NtQueryInformationThread` contract. Reuse loader and thread state; route existing `RtlUnwind` to its present handler and verify static import precedence. Expose a reusable path for named HLE module exports in Task 2 without taking on generic Wine runtime work.
+- [x] Run the focused fixture and standard/media build and startup tests. Record exact commands and review independently before Task 2. See [Task 1 evidence](../../../build/startup/system-dll-hle/task-1-report.md), including the limit of the static precedence check.
+- [x] Reuse the same named-module registry for `dsound.dll`, exposing `DirectSoundCreate`/`DirectSoundCreate8` and ordinals 1/11 to Bink's dynamic loader. Evidence and the audio regression fixture are in [the audio plan](./2026-12-06-me2-audio-output.md).
 
 ### Task 2: Resolve DirectDraw and execute the real ME2 video-memory probe
 

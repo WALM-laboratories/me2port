@@ -57,6 +57,118 @@ void me2_exclude_vmem_image(uint32_t base, uint32_t size) {
     end = text.index('int hle_vmem_query(', start)
     replace(text[start:end], '#define ME2_KERNEL_VMEM\n#include "kernel_compat.inc"\n#undef ME2_KERNEL_VMEM\n')
 elif source.name == 'hle_win32.c':
+    # Hardened guest heap. The donor keeps a 16-byte header before every block:
+    # [p-16] capacity, [p-12] requested size, [p-8] and [p-4] unused. Three donor
+    # defects can hand one address to two live guest objects, which is one of the
+    # shapes behind an intermittent null virtual dispatch:
+    #   1. ghfree() queued any pointer without checking that the block is live, so
+    #      a double free put one address on the list twice.
+    #   2. ghfree() accepted pointers outside the heap, so a stack or VirtualAlloc
+    #      pointer was read as a header and its garbage capacity entered the list.
+    #   3. Reuse never split an oversized block, so a large block satisfied a tiny
+    #      request and the remainder was lost; with no coalescing the 256 MB region
+    #      runs out and ghalloc starts returning 0.
+    # [p-8] becomes a state word so a double free costs one load, not a list walk.
+    HEAP = r'''#define ME2_HEAP_LIVE 0x32484C56u   /* 'VLH2' */
+#define ME2_HEAP_FREE 0x32484652u   /* 'RFH2' */
+#define ME2_HEAP_SPLIT_MIN 64u      /* split only if a header plus 48 bytes fit */
+#define ME2_HEAP_MAX_WARN 32u
+static int g_heap_noreuse = -1;
+static unsigned g_heap_warned;
+
+static void heap_init_mode(void) {
+    if (g_heap_noreuse < 0) g_heap_noreuse = getenv("ME1_HEAP_NOREUSE") != NULL;
+}
+/* Bounded: a corrupt guest can reach these paths every frame. */
+static void heap_warn(const char* what, uint32_t p, uint32_t v) {
+    if (g_heap_warned >= ME2_HEAP_MAX_WARN) return;
+    fprintf(stderr, "[hle] heap: %s (block %08x, value %08x)\n", what, p, v);
+    if (++g_heap_warned == ME2_HEAP_MAX_WARN)
+        fprintf(stderr, "[hle] heap: further heap warnings suppressed\n");
+}
+/* A pointer this allocator could have returned: inside the region, past the
+   first header, and 16-aligned like every block ghalloc hands out. */
+static int me2_heap_block(uint32_t p) {
+    return p >= HEAP_LO + 16u && p < HEAP_HI && !(p & 15u);
+}
+static void heap_push_locked(uint32_t p, uint32_t cap) {
+    FreeBlk* b = malloc(sizeof *b);
+    wr32(p - 8, ME2_HEAP_FREE);
+    if (!b) return;   /* host OOM: the block stays marked free and is not reused */
+    b->p = p; b->size = cap; b->next = freelist; freelist = b;
+}
+static void ghfree_locked(uint32_t p) {
+    uint32_t cap = rd32(p - 16);
+    if (rd32(p - 8) == ME2_HEAP_FREE) {
+        heap_warn("double free ignored, block is already on the free list", p, cap);
+        return;
+    }
+    if (!cap || (cap & 15u) || (uint64_t)p + cap > HEAP_HI) {
+        heap_warn("free ignored, header capacity is not a live block", p, cap);
+        return;
+    }
+    if (g_heap_noreuse) { wr32(p - 8, ME2_HEAP_FREE); return; }   /* use-after-free debugging */
+    heap_push_locked(p, cap);
+}
+static uint32_t ghalloc_locked(uint32_t size, int zero) {
+    heap_init_mode();
+    if (size > HEAP_HI - HEAP_LO) {   /* before rounding: (size+15)&~15 wraps to 0 */
+        heap_warn("allocation larger than the whole guest heap refused", 0, size);
+        return 0;
+    }
+    uint32_t need = (size + 15u) & ~15u; if (!need) need = 16;
+    for (FreeBlk** pp = &freelist; *pp; pp = &(*pp)->next) {
+        FreeBlk* b = *pp;
+        if (b->size < need) continue;
+        uint32_t p = b->p, cap = b->size;
+        *pp = b->next; free(b);
+        /* Return the tail instead of losing it: without this a megabyte block
+           is consumed by a 16-byte request and never comes back. */
+        if (cap - need >= ME2_HEAP_SPLIT_MIN) {
+            uint32_t tail = p + need + 16u, tailcap = cap - need - 16u;
+            wr32(tail - 16, tailcap);
+            wr32(tail - 12, 0);
+            heap_push_locked(tail, tailcap);
+            cap = need;
+        }
+        wr32(p - 16, cap); wr32(p - 12, size); wr32(p - 8, ME2_HEAP_LIVE);
+        if (zero) memset(M + p, 0, need);
+        return p;
+    }
+    uint32_t p = heap_top + 16;
+    if ((uint64_t)p + need > HEAP_HI) {
+        fprintf(stderr, "[hle] heap: exhausted at %08x, %u bytes requested; HeapAlloc returns NULL\n",
+                heap_top, size);
+        return 0;
+    }
+    heap_top = p + need;
+    wr32(p - 16, need); wr32(p - 12, size); wr32(p - 8, ME2_HEAP_LIVE);
+    if (zero) memset(M + p, 0, need);
+    return p;
+}
+void ghfree(uint32_t p) {
+    heap_init_mode();
+    if (!p) return;
+    if (!me2_heap_block(p)) {
+        heap_warn("free ignored, pointer is outside the guest heap", p, 0);
+        return;
+    }
+    pthread_mutex_lock(&g_heap_mx);
+    ghfree_locked(p);
+    pthread_mutex_unlock(&g_heap_mx);
+}
+uint32_t ghsize(uint32_t p) { return me2_heap_block(p) ? rd32(p - 12) : 0; }
+'''
+    # Replace the donor allocator, free and size helpers in one block. The
+    # forward declaration and the locking ghalloc wrapper above stay as they are.
+    start = text.index('static uint32_t ghalloc_locked(uint32_t size, int zero) {\n    uint32_t need')
+    end = text.index('uint32_t gstrdup(const char* s)')
+    replace(text[start:end], HEAP)
+    # A failed allocation must not be written through.
+    replace('uint32_t gstrdup(const char* s) { uint32_t n = strlen(s) + 1, p = ghalloc(n, 0); memcpy(M + p, s, n); return p; }',
+            'uint32_t gstrdup(const char* s) { uint32_t n = strlen(s) + 1, p = ghalloc(n, 0); if (!p) return 0; memcpy(M + p, s, n); return p; }')
+    replace('    uint32_t n = strlen(s) + 1, p = ghalloc(2 * n, 0);\n',
+            '    uint32_t n = strlen(s) + 1, p = ghalloc(2 * n, 0);\n    if (!p) return 0;\n')
     start = '    { "ws2_32.dll", "#115"'
     end = '    { "wsock32.dll", "#51", 3, k_Ret0 },\n'
     replace(text[text.index(start):text.index(end) + len(end)], '')
@@ -131,18 +243,28 @@ void me2_loader_unwind(void) {
         attaching &= ~bit;
         if (!r) g_reg[i].attached = -1;''')
     replace('!g_reg[i].attached', 'g_reg[i].attached <= 0', 2)
-    replace('int attached, no_thread_calls;', 'int attached, no_thread_calls, system_hle;')
+    # Handle/export lookups also run under the HLE lock; taking the loader lock
+    # there would reverse the order used by DllMain callbacks.
+    replace('int attached, no_thread_calls;', '_Atomic int attached; int no_thread_calls, system_hle;')
     anchor = 'uint32_t hle_module_handle(const char* name) {'
     replace(anchor, '#include "system_dlls.inc"\n' + anchor)
     replace('    for (int i = 0; i < g_nreg; i++) if (!strcasecmp(base_name(g_reg[i].path), base_name(name))) return g_reg[i].m->base;',
             '''    for (int i = 0; i < g_nreg; i++) {
         int match = g_reg[i].system_hle ? system_module_name_matches(name,g_reg[i].path)
                                         : !strcasecmp(base_name(g_reg[i].path),base_name(name));
-        if (match) return g_reg[i].m->base;
+        if (match) return g_reg[i].attached < 0 ? 0 : g_reg[i].m->base;
     }''')
     replace('        uint32_t v = rt_find_export(g_reg[i].m, name);',
+            '        if (g_reg[i].attached < 0) return 0;\n'
             '        uint32_t v = rt_find_export(g_reg[i].m, name);\n'
             '        if (!v && g_reg[i].system_hle) hle_set_last_error(rt_cur(),127); /* ERROR_PROC_NOT_FOUND */')
+elif source.name == 'hle_input.c':
+    # SDL reads these fields through hle_ui_cursor while the guest updates them.
+    replace('int type, refs, acquired; uint32_t bufsize, coop, hevent;',
+            '_Atomic int type, acquired; int refs; _Atomic uint32_t coop; uint32_t bufsize, hevent;')
+    replace('    uint32_t unacq_ms;', '    _Atomic uint32_t unacq_ms;')
+    replace('d->acquired = 0; d->unacq_ms = now_ms();', 'd->unacq_ms = now_ms(); d->acquired = 0;')
+    replace('only plain ints are read.', 'only atomic fields are read.')
 elif source.name == 'hle_fs.c':
     replace(r'"C:\\MassEffect"', r'"C:\\MassEffect2"')
     replace(r'\\BioWare\\Mass Effect\\Config', r'\\BioWare\\Mass Effect 2\\Config')
@@ -238,7 +360,9 @@ unsigned me2_post_live_thread(uint32_t tid, uint32_t msg, uint32_t wp, uint32_t 
     replace('    /* main thread: Windows keeps the process alive while other threads run */',
             '    me2_winsock_drop_thread(t->tid);\n    /* main thread: Windows keeps the process alive while other threads run */')
     replace('!t->terminated', '!thread_terminated(t)', 4)
-    replace('if (self->terminated)', 'if (thread_terminated(self))')
+    replace('        if (self->terminated) { term = 1; break; }\n', '')
+    replace('    for (;;) {\n        if (all) {',
+            '    for (;;) {\n        if (thread_terminated(self)) { term = 1; break; }\n        if (all) {')
     replace('    if (term) exit_current_thread(self->exit_code);', '    if (term) hle_thread_check();')
     replace('            t->exit_code = rt_call(&t->cpu, t->start, 1, (uint32_t*)&t->param);',
             '''            uint32_t code = rt_call(&t->cpu, t->start, 1, (uint32_t*)&t->param);
@@ -304,6 +428,9 @@ unsigned me2_post_live_thread(uint32_t tid, uint32_t msg, uint32_t wp, uint32_t 
             '    { "ws2_32.dll", "WSAResetEvent", 1, k_ResetEvent, HLE_NOLOCK },\n'
             '    { "ws2_32.dll", "WSAWaitForMultipleEvents", 5, wsa_wait_events, HLE_NOLOCK },\n')
 elif source.name == 'hle_exe.c':
+    replace('static int ui_trace(void) { static int t = -1;',
+            'static int ui_trace(void) { static _Atomic int t = -1;')
+    replace('static unsigned g_curlog;', 'static _Atomic unsigned g_curlog;')
     start = '    /* wsock32 ordinals'
     end = 'D("wsock32.dll", "#116", 0, r0)\n'
     replace(text[text.index(start):text.index(end) + len(end)], '')
@@ -391,9 +518,127 @@ int me2_register_hle_image(Module *m) {
     const FuncEntry *f=lookup(target);
     return f && f->fn && !f->owner;
 }
+/* Scoped trace for the texture upload path: 004b3070 locks a texture through the RHI vtable slot
+ * (return site 004b322a) and 004b3410 then copies rows into the pointer it returned.  The RHI entry
+ * is a ret 0x14 function, so the return address is already popped by the time we see eax again make
+ * of it - keep the site on a small stack instead. */
+#define P4B_DEPTH 64
+static uint32_t p4b_stk_t[P4B_DEPTH], p4b_stk_tex[P4B_DEPTH], p4b_stk_mip[P4B_DEPTH];
+static int p4b_n;
+static void me2_trace_call(CPU* c, uint32_t t) {
+    if (p4b_n < P4B_DEPTH) {
+        p4b_stk_t[p4b_n] = t; p4b_stk_tex[p4b_n] = rd32(c->esp + 4); p4b_stk_mip[p4b_n] = rd32(c->esp + 8);
+    }
+    p4b_n++;
+    if (rd32(c->esp) == 0x4b322au)
+        fprintf(stderr, "[p4b] lock target=%08x tex=%08x mip=%08x a3=%08x a4=%08x\\n",
+                t, rd32(c->esp + 4), rd32(c->esp + 8), rd32(c->esp + 0xcu), rd32(c->esp + 0x10u));
+}
+static void me2_trace_ret(CPU* c) {
+    if (p4b_n > 0) p4b_n--;
+    if (p4b_n < P4B_DEPTH && p4b_stk_t[p4b_n] == 0x9d5cf0u)
+        fprintf(stderr, "[p4b] lock tex=%08x mip=%08x -> eax=%08x%s\\n",
+                p4b_stk_tex[p4b_n], p4b_stk_mip[p4b_n], c->eax,
+                (c->eax >= 0x00800000u && c->eax < 0x78000000u) ? "" : "  (OUTSIDE the guest arenas)");
+}
 ''' + anchor)
+    replace('''    e->fn(c);
+}''', '''    me2_trace_call(c, t);
+    e->fn(c);
+    me2_trace_ret(c);
+}''')
+    replace('            uint32_t ret = rd32(c->esp);',
+            '''            uint32_t ret = rd32(c->esp);
+            {   /* frame of the function that made the failing call: [ebp+4] is its return address, and for
+                 * memcpy [ebp+8]/[ebp+0xc]/[ebp+0x10] are dest/src/len.  Also dump memcpy's own jump table
+                 * and the bytes just after it, so a self-overwriting copy is visible. */
+                uint32_t bp = c->ebp;
+                if (bp > 0x10000u && bp < 0x80000000u) {
+                    Module* cm = rt_module_at(rd32(bp + 4));
+                    fprintf(stderr, "  frame ebp=%08x ret=%08x [bp]=%08x [bp+8]=%08x [bp+0xc]=%08x [bp+0x10]=%08x caller=%s\\n",
+                            bp, rd32(bp + 4), rd32(bp), rd32(bp + 8), rd32(bp + 0xc), rd32(bp + 0x10),
+                            cm ? cm->name : "(no module)");
+                }
+                fprintf(stderr, "  memcpy table 78145124: %08x %08x %08x %08x | 78145210: %08x %08x %08x %08x\\n",
+                        rd32(0x78145124u), rd32(0x78145128u), rd32(0x7814512cu), rd32(0x78145130u),
+                        rd32(0x78145210u), rd32(0x78145214u), rd32(0x78145218u), rd32(0x7814521cu)); }''')
+    anchor = 'void call_import(CPU* c, uint32_t slot) {\n'
+    replace(anchor, '''/* memcpy issued from the ME2 texture row-copy loop 004b3410 (thunk 00d64448, return site 004b34d7
+ * in the row loop / 004b3496 in the one-shot path).  The destination must be one of the locked
+ * surfaces, i.e. inside a guest arena; anything else means the loop walked off its buffer. */
+#define P4B_RING 8
+static uint32_t p4b_ring[P4B_RING][3];
+static unsigned p4b_ring_n;
+static void me2_trace_memcpy(CPU* c) {
+    uint32_t ret = rd32(c->esp);
+    uint32_t dest, src, len;
+    if (ret != 0x4b34d7u && ret != 0x4b3496u) return;
+    dest = rd32(c->esp + 4u); src = rd32(c->esp + 8u); len = rd32(c->esp + 0xcu);
+    p4b_ring[p4b_ring_n & (P4B_RING - 1u)][0] = dest;
+    p4b_ring[p4b_ring_n & (P4B_RING - 1u)][1] = src;
+    p4b_ring[p4b_ring_n & (P4B_RING - 1u)][2] = len;
+    p4b_ring_n++;
+    {   /* one line per 004b3410 invocation: the loop parameters and the mip descriptor it will walk */
+        static uint32_t last_L;
+        uint32_t L = c->esp + 0x10u;
+        if (L != last_L) {
+            static unsigned nloops;
+            uint32_t th = rd32(L + 0x18u), ix = rd32(L + 0x1cu);
+            uint32_t dst0 = rd32(L + 0x20u), a4v = rd32(L + 0x24u), rws = rd32(L + 0x10u);
+            uint32_t mg = th > 0x10000u ? rd32(th + 0x2cu) : 0u;
+            uint32_t ar = mg > 0x10000u ? rd32(mg + 0xc0u) : 0u;
+            uint32_t de = ar > 0x10000u ? rd32(ar + ix * 4u) : 0u;
+            last_L = L;
+            if (rws > 0x10000u || nloops < 10u)
+                fprintf(stderr, "[p4b] LOOP#%u this=%08x idx=%08x rows=%08x dest=%08x a4=%08x desc=%08x w=%08x h=%08x fmt=%02x rhi=%08x\\n",
+                        nloops, th, ix, rws, dst0, a4v, de,
+                        de > 0x10000u ? rd32(de + 0x34u) : 0u,
+                        de > 0x10000u ? rd32(de + 0x38u) : 0u,
+                        mg > 0x10000u ? rd8(mg + 0xd4u) : 0u,
+                        th > 0x10000u ? rd32(th + 0xe4u) : 0u);
+            nloops++;
+        }
+    }
+    if (dest < 0x00800000u || dest >= 0x78000000u) {
+        uint32_t a1 = rd32(c->esp + 0x28u), a2 = rd32(c->esp + 0x2cu), a4 = rd32(c->esp + 0x34u);
+        uint32_t rows = rd32(c->esp + 0x20u);
+        uint32_t mgr = a1 > 0x10000u ? rd32(a1 + 0x2cu) : 0u;
+        uint32_t arr = mgr > 0x10000u ? rd32(mgr + 0xc0u) : 0u;
+        uint32_t ob  = arr > 0x10000u ? rd32(arr + a2 * 4u) : 0u;
+        fprintf(stderr, "[p4b] ROWCOPY dest=%08x src=%08x len=%08x rows_left=%08x obj=%08x idx=%08x a4=%08x destobj=%08x w=%08x h=%08x OUTSIDE THE ARENAS\\n",
+                dest, src, len, rows, a1, a2, a4, ob,
+                ob > 0x10000u ? rd32(ob + 0x34u) : 0u, ob > 0x10000u ? rd32(ob + 0x38u) : 0u);
+        {   static int shown;
+            if (!shown++) {
+                uint32_t base3 = rd32(c->esp + 0x30u);
+                fprintf(stderr, "[p4b]   obj=%08x mgr=%08x arr=%08x count=%08x fmt=%02x lock=%08x\\n",
+                        a1, mgr, arr, mgr > 0x10000u ? rd32(mgr + 0xc4u) : 0u,
+                        mgr > 0x10000u ? rd8(mgr + 0xd4u) : 0u, base3);
+                if (arr > 0x10000u)
+                    fprintf(stderr, "[p4b]   arr[]: %08x %08x %08x %08x %08x %08x\\n",
+                            rd32(arr), rd32(arr + 4u), rd32(arr + 8u), rd32(arr + 0xcu),
+                            rd32(arr + 0x10u), rd32(arr + 0x14u));
+                if (ob > 0x10000u)
+                    fprintf(stderr, "[p4b]   destobj: %08x %08x %08x %08x | %08x %08x %08x %08x\\n",
+                            rd32(ob), rd32(ob + 4u), rd32(ob + 8u), rd32(ob + 0xcu),
+                            rd32(ob + 0x30u), rd32(ob + 0x34u), rd32(ob + 0x38u), rd32(ob + 0x3cu));
+            } }
+    }
+}
+''' + anchor)
+    replace('''    uint32_t t = rd32(slot);
+    if (!t) {''', '''    uint32_t t;
+    if (slot == 0xeef424u) me2_trace_memcpy(c);
+    t = rd32(slot);
+    if (!t) {''')
     anchor = 'void rt_fault(CPU* c, uint32_t eip, const char* why) {\n'
-    replace(anchor, anchor + '    char fault[400];\n    snprintf(fault, sizeof fault, "Guest fault at %08x: %s", eip, why);\n    startup_error(fault);\n')
+    replace(anchor, anchor + '    char fault[400];\n    snprintf(fault, sizeof fault, "Guest fault at %08x: %s", eip, why);\n    startup_error(fault);\n'
+            '    { unsigned k = p4b_ring_n > P4B_RING ? p4b_ring_n - P4B_RING : 0u;\n'
+            '      fprintf(stderr, "  last row copies (%u total):\\n", p4b_ring_n);\n'
+            '      for (; k < p4b_ring_n; k++)\n'
+            '          fprintf(stderr, "    dest=%08x src=%08x len=%08x\\n",\n'
+            '                  p4b_ring[k & (P4B_RING - 1u)][0], p4b_ring[k & (P4B_RING - 1u)][1],\n'
+            '                  p4b_ring[k & (P4B_RING - 1u)][2]); }\n')
     replace('#include "hle.h"\n', '#include "hle.h"\n#include "compat_guest.h"\n')
     text = '#include "events.h"\n' + text
 else:

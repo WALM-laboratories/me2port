@@ -158,6 +158,7 @@ static inline uint32_t rt_eh_target(RtEhFrame* f) { return f->target; }
 void rt_eh_land(CPU* c, const FuncEntry* e);                   /* longjmps to the owner's frame; returns if none */
 void rt_eh_reset(void);                                        /* thread root: forget all frames */
 void rt_raise_hw(CPU* c, uint32_t code, uint32_t eip) __attribute__((noreturn));
+void rt_raise_av(CPU* c, uint32_t addr, uint32_t eip) __attribute__((noreturn));
 
 void dispatch_call(CPU* c, uint32_t target);
 #define dispatch_jmp dispatch_call

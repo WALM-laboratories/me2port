@@ -16,6 +16,30 @@ if source.name == 'hle_d3d9_gl.h':
         extern void me1gl_set_window(void *);
         me1gl_set_window(me2_drawable);
     }''')
+    view = 'static void set_view(int ww, int wh, int fw, int fh) {'
+    view_out = '    g_view[0] = (ww - vw) / 2; g_view[1] = (wh - vh) / 2; g_view[2] = vw; g_view[3] = vh; g_view[4] = fw; g_view[5] = fh;'
+    if text.count(view) != 1 or text.count(view_out) != 1:
+        raise SystemExit('reference viewport geometry changed; update adaptation')
+    begin = text.index(view)
+    end = text.index('\n}', begin) + 2
+    original_view = text[begin:end]
+    calculator = original_view.replace(view, '''static int input_stretch; /* paired with g_view under g_pmx */
+static void compute_view(int ww, int wh, int fw, int fh, int stretch, int out[6]) {''')
+    calculator = calculator.replace('g_stretch', 'stretch').replace(view_out, view_out.replace('g_view', 'out'))
+    text = text.replace(original_view, calculator + '''
+static void set_view(int ww, int wh, int fw, int fh) {
+    input_stretch = g_stretch;
+    compute_view(ww, wh, fw, fh, input_stretch, g_view);
+}
+int me2_get_input_view(int ww, int wh, int *x, int *y, int *w, int *h, int *fw, int *fh) {
+    int view[6] = {0};
+    pthread_mutex_lock(&g_pmx);
+    if (g_view[4] > 0 && g_view[5] > 0)
+        compute_view(ww, wh, g_view[4], g_view[5], input_stretch, view);
+    pthread_mutex_unlock(&g_pmx);
+    *x = view[0]; *y = view[1]; *w = view[2]; *h = view[3]; *fw = view[4]; *fh = view[5];
+    return *w > 0 && *h > 0;
+}''')
     target.write_text(text.replace(anchor, anchor + '\n'
                       '            else if (!fake) startup_first_present();'))
     sys.exit(0)

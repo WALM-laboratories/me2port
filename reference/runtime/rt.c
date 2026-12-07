@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <strings.h>
+#include <execinfo.h>
 
 uint8_t* g_mbase;   /* guest arena base (see rt.h: M is a macro over this, or a constant with RT_FIXED_ARENA) */
 CPU g_cpu;                      /* main thread */
@@ -229,15 +230,52 @@ static const FuncEntry* lookup(uint32_t t) {
     return e;
 }
 
+/* diagnostic (fault only): where the failing indirect call/import jump came from.
+ * host_ret is the host return address inside the generated function, so the generated C line can be resolved offline;
+ * import_dll/import_name are set when the target was read from an import slot that nothing bound. */
+typedef struct { uintptr_t host_ret; const char* import_dll; const char* import_name; uint32_t import_slot; } FaultSite;
+static _Thread_local FaultSite g_fs;
+static void fault_mem(const char* tag, uint32_t a);
+static void fault_chain(const char* tag, uint32_t o);
+static int seh_av_enabled(void) {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("ME1_SEH_AV"); v = !(e && *e == '0'); }
+    return v;
+}
 void dispatch_call(CPU* c, uint32_t t) {
     if (hle_is_thunk(t)) { hle_invoke(c, t); return; }
     const FuncEntry* e = lookup(t);
-    if (!e) rt_fault(c, t, "dispatch: no function at target");
+    if (!e) {
+        if (!g_fs.host_ret) g_fs.host_ret = (uintptr_t)__builtin_return_address(0);
+        if (seh_av_enabled()) {   /* Windows: an indirect call to an address with no code is an access violation, and the
+                                   * engine's __try/__except may handle it (the same code path recovers under Wine). */
+            uint32_t ret = rd32(c->esp);
+            fprintf(stderr, "[rt] no function at %08x (call from %08x, thread %u): raising a guest access violation\n",
+                    t, ret, rd32(c->fs_base + 0x24));
+            /* registers at the failing indirect call (the SEH walk later clobbers them): the receiver objects and their
+             * callback slots tell which engine object was created without its notification vtable/function. */
+            fprintf(stderr, "  regs at call: eax=%08x ecx=%08x edx=%08x ebx=%08x esi=%08x edi=%08x ebp=%08x esp=%08x\n",
+                    c->eax, c->ecx, c->edx, c->ebx, c->esi, c->edi, c->ebp, c->esp);
+            fault_mem("eax", c->eax); fault_mem("ecx", c->ecx); fault_mem("edx", c->edx);
+            fault_chain("eax", c->eax); fault_chain("ecx", c->ecx); fault_chain("edx", c->edx);
+            rt_raise_av(c, t, ret);
+        }
+        rt_fault(c, t, "dispatch: no function at target");
+    }
     if (e->owner && rt_eh_depth) rt_eh_land(c, e);   /* exception transfer into a live frame (does not return if found) */
     e->fn(c);
 }
 
-void call_import(CPU* c, uint32_t slot) { dispatch_call(c, rd32(slot)); }
+void call_import(CPU* c, uint32_t slot) {
+    uint32_t t = rd32(slot);
+    if (!t) {   /* nothing bound this import: remember which one, for the fault report */
+        g_fs.host_ret = (uintptr_t)__builtin_return_address(0); g_fs.import_slot = slot;
+        for (int i = 0; i < g_nmods && !g_fs.import_name; i++)
+            for (unsigned k = 0; k < g_mods[i]->nimports; k++)
+                if (g_mods[i]->imports[k].slot == slot) { g_fs.import_dll = g_mods[i]->imports[k].dll; g_fs.import_name = g_mods[i]->imports[k].name; break; }
+    }
+    dispatch_call(c, t);
+}
 
 #define RET_SENTINEL 0xFFFFFFF0u
 uint32_t rt_call(CPU* c, uint32_t va, int nargs, const uint32_t* args) {
@@ -252,12 +290,69 @@ uint32_t rt_call(CPU* c, uint32_t va, int nargs, const uint32_t* args) {
     return c->eax;
 }
 
+static void fault_mem(const char* tag, uint32_t a) {
+    if (a < 0x10000 || a >= 0x80000000u) return;
+    fprintf(stderr, "  %s [%08x]:", tag, a);
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = rd32(a + 4u * (uint32_t)i); Module* m = rt_module_at(v);
+        if (m && v - m->base >= 0x1000) fprintf(stderr, " %08x(%s+%x)", v, m->name, v - m->base);
+        else fprintf(stderr, " %08x", v);
+    }
+    fprintf(stderr, "\n");
+}
+/* a UObject-like chain: +0x3c links to the next object (ME2's IsKindOf walk in 008f77a0), +8 holds the flags it tests
+ * (0x2000), +0x11c/+0x120 are member interface pointers the loader/engine calls through without a null check. */
+static void fault_chain(const char* tag, uint32_t o) {
+    for (int i = 0; i < 6 && o >= 0x10000 && o < 0x80000000u; i++) {
+        uint32_t vt = rd32(o), fl = rd32(o + 8), nx = rd32(o + 0x3c);
+        fprintf(stderr, "  %s chain[%d] %08x: vtbl %08x flags %08x +bc %08x +11c %08x +120 %08x +3c %08x\n",
+                tag, i, o, vt, fl, rd32(o + 0xbc), rd32(o + 0x11c), rd32(o + 0x120), nx);
+        if (nx == o) break;
+    }
+}
 void rt_fault(CPU* c, uint32_t eip, const char* why) {
     fprintf(stderr, "[rt] FAULT at %08x: %s\n  eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
             eip, why, c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
+    /* diagnostic: the generated instruction that made the failing indirect call. The last pushed return address is on
+     * the guest stack (a direct `call [reg]`); for a tail `jmp` it is the caller's frame instead. */
+    { uint32_t ret = rd32(c->esp); Module* cm = rt_module_at(ret); uintptr_t p = g_fs.host_ret; const FuncEntry* best = NULL; Module* bm = NULL;
+      if (cm) fprintf(stderr, "  call site: %s+%x (guest return address)\n", cm->name, ret - cm->base);
+      else fprintf(stderr, "  call site: not a direct call; [esp]=%08x\n", ret);
+      for (int i = 0; i < g_nmods; i++) for (unsigned k = 0; k < g_mods[i]->nfuncs; k++) {
+          uintptr_t f = (uintptr_t)g_mods[i]->funcs[k].fn;
+          if (f <= p && p - f < 0x4000000ull && (!best || f > (uintptr_t)best->fn)) { best = &g_mods[i]->funcs[k]; bm = g_mods[i]; }
+      }
+      if (best) fprintf(stderr, "  host return address: %s+%x fn+%#lx\n", bm->name, best->va - bm->base, (unsigned long)(p - (uintptr_t)best->fn));
+      if (g_fs.import_slot) {
+          if (g_fs.import_name) fprintf(stderr, "  unresolved import: %s!%s (slot %08x)\n", g_fs.import_dll, g_fs.import_name, g_fs.import_slot);
+          else fprintf(stderr, "  unresolved import slot %08x (no name in the import tables)\n", g_fs.import_slot);
+      } }
+    { void* bt[40]; int n = backtrace(bt, 40);
+      fprintf(stderr, "  host backtrace (guest view):");
+      for (int i = 1; i < n; i++) {   /* frame 0 is rt_fault itself */
+          uintptr_t p = (uintptr_t)bt[i]; const FuncEntry* best = NULL; Module* bm = NULL;
+          for (int m = 0; m < g_nmods; m++) for (unsigned k = 0; k < g_mods[m]->nfuncs; k++) {
+              uintptr_t f = (uintptr_t)g_mods[m]->funcs[k].fn;
+              if (f <= p && p - f < 0x4000000ull && (!best || f > (uintptr_t)best->fn)) { best = &g_mods[m]->funcs[k]; bm = g_mods[m]; }
+          }
+          if (best) fprintf(stderr, "%s%s+%x", i == 1 ? "\n    " : " ", bm->name, best->va - bm->base);
+          else if (i == 1) fprintf(stderr, "\n    (host)");
+      }
+      fprintf(stderr, "\n"); }
+    void hle_thread_fault_dump(void); hle_thread_fault_dump();
     fprintf(stderr, "  stack:");
     for (int i = 0; i < 8; i++) fprintf(stderr, " %08x", rd32(c->esp + 4 * i));
-    fprintf(stderr, "\n  code addresses on the stack (likely return addresses):");
+    fprintf(stderr, "\n");
+    fault_mem("esi", c->esi); fault_mem("edi", c->edi); fault_mem("ebx", c->ebx);
+    fault_mem("ecx", c->ecx); fault_mem("eax", c->eax);
+    fault_chain("ecx", c->ecx); fault_chain("esi", c->esi); fault_chain("edi", c->edi);
+    fault_chain("eax", c->eax); fault_chain("edx", c->edx);
+    if (c->esi >= 0x10000 && c->esi < 0x80000000u) {
+        uint32_t vt = rd32(c->esi);
+        fault_mem("vtbl", vt);
+        if (vt >= 0x10000 && vt < 0x80000000u) { fault_mem("vt+0x140", vt + 0x140); fault_mem("vt+0x160", vt + 0x160); }
+    }
+    fprintf(stderr, "  code addresses on the stack (likely return addresses):");
     for (int i = 0, n = 0; i < 2048 && n < 32; i++) {
         uint32_t a = c->esp + 4 * i, v = rd32(a); Module* m = rt_module_at(v);
         if (m && v - m->base >= 0x1000) { fprintf(stderr, "%s%s+%x", n % 6 ? " " : "\n    ", m->name, v - m->base); n++; }

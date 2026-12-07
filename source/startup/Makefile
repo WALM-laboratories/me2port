@@ -19,7 +19,7 @@ LOADING_HEADERS := $(wildcard $(LOADING)/*.h)
 DONOR := rt rt_fp cpu_profile hle_win32 hle_sys hle_fs hle_mod hle_thread hle_seh hle_exe hle_vmem hle_d3d9_cmd gearmass sm3_glsl hle_hb hle_input hle_al
 DONOR_O := $(addprefix $(BUILD)/runtime/,$(addsuffix .o,$(DONOR))) $(BUILD)/runtime/hle_d3d9.o $(BUILD)/runtime/ini.o $(BUILD)/runtime/me1settings.o
 DONOR_H := $(wildcard $(REF)/runtime/*.h) $(wildcard $(REF)/settings/*.h)
-ADAPTED := $(addprefix $(BUILD)/runtime/,$(addsuffix .o,rt hle_vmem hle_fs hle_sys hle_win32 hle_exe hle_thread hle_seh))
+ADAPTED := $(addprefix $(BUILD)/runtime/,$(addsuffix .o,rt hle_vmem hle_fs hle_sys hle_win32 hle_exe hle_thread hle_seh hle_input))
 GUEST_MODULES := me2 crt cpp pxcuda pxc pxcook pxl nxcook pxext umbra physxdevice
 GENERATED := $(foreach m,$(GUEST_MODULES),$(wildcard $(IMAGES)/$(m)/*.c))
 GAME_O := $(patsubst $(IMAGES)/%.c,$(BUILD)/guest/%.o,$(GENERATED))
@@ -29,7 +29,7 @@ MEDIA_O := $(patsubst $(IMAGES)/%.c,$(BUILD)/guest/%.o,$(MEDIA_GENERATED))
 MEDIA_GAME ?= $(ROOT)/game
 MEDIA_VERIFY := $(ROOT)/tests/startup/verify_media_compat.py
 MEDIA_FIXTURES := $(ROOT)/tests/startup/fixtures
-LOCAL := runner.c modules.c events.c shell_argv.c pe_resource.c power_info.c physx_probe.c native_window.c
+LOCAL := runner.c modules.c events.c shell_argv.c pe_resource.c power_info.c physx_probe.c native_window.c audio.c
 
 .PHONY: all check-runner check-physxdevice generated-check media-compat media-generated-check media-fixtures check-media-compat
 all: $(BUILD)/me2-runner
@@ -105,7 +105,7 @@ $(BUILD)/loading/%.o: $(LOADING)/%.c $(LOADING_HEADERS)
 	$(CC) $(CFLAGS) $(WINDOW_CFLAGS) $(WEBP_CFLAGS) -c $< -o $@
 
 $(BUILD)/test-runner: $(LOCAL) $(DONOR_O) $(LOADING_O) $(LOADING_HEADERS) modules.h events.h physx_probe.h native_window.h $(ROOT)/tests/startup/compat_fixture.inc $(ROOT)/tests/startup/task3_fixture.inc $(ROOT)/tests/startup/task3_host_fixture.inc $(ROOT)/tests/startup/task3_recv_fixture.inc $(ROOT)/tests/startup/console_fixture.inc
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(FLAGS) $(WINDOW_CFLAGS) -I$(LOADING) -DSTARTUP_TEST $(LOCAL) $(DONOR_O) $(LOADING_O) $(WEBP_ARCHIVE) $(LDLIBS) $(WINDOW_LIBS) -Wl,--wrap=gethostbyname_r,--wrap=gethostbyaddr_r,--wrap=recvmsg,--wrap=pthread_cond_wait -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FLAGS) $(WINDOW_CFLAGS) -I$(LOADING) -DSTARTUP_TEST $(LOCAL) $(DONOR_O) $(LOADING_O) $(WEBP_ARCHIVE) $(LDLIBS) $(WINDOW_LIBS) -Wl,--wrap=gethostbyname_r,--wrap=gethostbyaddr_r,--wrap=recvmsg,--wrap=pthread_cond_wait,--wrap=SDL_SetRelativeMouseMode -o $@
 
 $(BUILD)/me2-runner: $(LOCAL) $(DONOR_O) $(GAME_O) $(LOADING_O) $(LOADING_HEADERS) modules.h events.h physx_probe.h native_window.h | generated-check
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(FLAGS) $(WINDOW_CFLAGS) -I$(LOADING) $(LOCAL) $(DONOR_O) $(GAME_O) $(LOADING_O) $(WEBP_ARCHIVE) $(LDLIBS) $(WINDOW_LIBS) -o $@
@@ -130,6 +130,15 @@ check-ntdll: $(BUILD)/test-ntdll-guest $(BUILD)/test-ntdll-guest-media
 	@set -eu; docs=$$(mktemp -d '$(abspath $(BUILD))/ntdll-docs.XXXXXX'); \
 	 trap 'rmdir "$$docs"' EXIT; \
 	 for fixture in $^; do timeout 30s "$$fixture" '$(abspath $(IMAGES))' "$$docs"; done
+
+.PHONY: check-audio
+$(BUILD)/test-audio-guest: $(MEDIA_FIXTURES)/test_audio_guest.c $(LOCAL) audio.h $(DONOR_O) $(GAME_O) $(LOADING_O) $(LOADING_HEADERS) modules.h events.h physx_probe.h native_window.h compat_guest.h | generated-check
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FLAGS) $(WINDOW_CFLAGS) -I$(LOADING) $< $(filter-out runner.c,$(LOCAL)) $(DONOR_O) $(GAME_O) $(LOADING_O) $(WEBP_ARCHIVE) $(LDLIBS) $(WINDOW_LIBS) -o $@
+
+check-audio: $(BUILD)/test-audio-guest
+	@set -eu; docs=$$(mktemp -d '$(abspath $(BUILD))/audio-docs.XXXXXX'); \
+	 trap 'rmdir "$$docs"' EXIT; \
+	 SDL_AUDIODRIVER=dummy timeout 60s '$<' '$(abspath $(IMAGES))' "$$docs"
 
 check-runner: $(BUILD)/test-runner
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s $(ROOT)/tests/startup -p test_runner.py -v

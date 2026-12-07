@@ -114,6 +114,8 @@ static void unhandled(CPU* c, Area* A) {
         fprintf(stderr, "[seh] top-level filter %08x returned %d\n", g_top_filter, (int)r);
         if (r == 0xFFFFFFFFu) return;   /* EXCEPTION_CONTINUE_EXECUTION */
     }
+    { const char* e = getenv("ME1_SEH_REPORT");   /* same register/stack/thread dump as a dispatch fault */ 
+      if (!(e && *e == '0')) rt_fault(c, addr, "unhandled exception (no guest handler)"); }
     hle_report();
     exit(4);
 }
@@ -144,6 +146,21 @@ void rt_raise_hw(CPU* c, uint32_t code, uint32_t eip) {
     if (dispatch(c, &A)) rt_fault(c, eip, "a handler asked to continue after a hardware exception (not supported)");
     unhandled(c, &A);
     rt_fault(c, eip, "unhandled hardware exception");
+}
+
+/* an access violation at `addr`: the guest gets the same STATUS_ACCESS_VIOLATION a Windows machine would raise
+ * (read at addr), so a __try/__except that guards lazy initialization or a probe runs exactly as it does on Windows. */
+void rt_raise_av(CPU* c, uint32_t addr, uint32_t eip) {
+    uint32_t esp0 = c->esp;
+    Area A = area_below(esp0);
+    uint32_t info[2] = { 0u, addr };
+    fill_rec(A.rec, 0xC0000005u, 0, eip, 2, info);
+    fill_ctx(c, A.ctx, eip, esp0);
+    if (trace()) fprintf(stderr, "[seh] access violation at %08x (ip %08x, thread %u)\n", addr, eip, rd32(c->fs_base + 0x24));
+    c->esp = A.base - 64;
+    if (dispatch(c, &A)) rt_fault(c, eip, "a handler asked to continue after an access violation (not supported)");
+    unhandled(c, &A);
+    rt_fault(c, eip, "unhandled access violation");
 }
 
 static void k_RtlUnwind(CPU* c) {   /* (TargetFrame, TargetIp, ExceptionRecord, ReturnValue) */

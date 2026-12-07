@@ -51,6 +51,8 @@ uint32_t hle_resolve_impl(const char* dll, const char* name);
 uint32_t hle_call(const char* dll, const char* name, int nargs, const uint32_t* args);
 /* threads + sync objects (hle_thread.c) */
 extern const HleDef hle_thread_defs[]; extern const unsigned hle_thread_ndefs;
+void hle_thread_fault_dump(void);
+void hle_thread_stall_dump(void);   /* timeout/watchdog: every thread plus its stack's return addresses */
 void hle_thread_init(void);
 void hle_cpu_place(int heavy);   /* v0.10.13: 2 = guest main thread, 1 = render thread (big cores), 0 = other game thread (light cores); v1.2.1: 3 = D3D9 replay thread (like 1) */
 int  hle_heavy_tid(int which);   /* v0.10.13: 0 = main, 1 = render, 2 = D3D9 replay thread (v1.2.1); 0 if not registered yet */

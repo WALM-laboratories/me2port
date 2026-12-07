@@ -3,6 +3,7 @@
 #include "modules.h"
 #include "physx_probe.h"
 #include "native_window.h"
+#include "audio.h"
 #include "view.h"
 #include "hle.h"
 #include "compat_guest.h"
@@ -24,8 +25,13 @@ static uint32_t guest_result;
 void me2_exclude_vmem_image(uint32_t base, uint32_t size);
 
 static void configure_guest_command_line(void) {
-    /* Use ME2's own AppCompat override, not fabricated platform capabilities. */
-    hle_set_cmdline("\"C:\\MassEffect2\\Binaries\\MassEffect2.exe\" -CompatScale=2");
+    /* Use ME2's own AppCompat override, not fabricated platform capabilities.  ME2_GUEST_ARGS lets a
+     * diagnostic run add engine switches (e.g. "-log") without changing the validated default line. */
+    static char line[512];
+    const char *extra = getenv("ME2_GUEST_ARGS");
+    snprintf(line, sizeof line, "\"C:\\MassEffect2\\Binaries\\MassEffect2.exe\" -CompatScale=2%s%s",
+             extra && *extra ? " " : "", extra && *extra ? extra : "");
+    hle_set_cmdline(line);
 }
 
 #ifdef STARTUP_TEST
@@ -138,6 +144,142 @@ static int test_window_cancel_handoff(void) {
     if (SDL_PushEvent(&e)!=1 || !me2_window_poll(20)) return 3;
     pthread_join(thread,NULL);
     return acquired ? 4 : 0;
+}
+static bool test_input_event(SDL_Event event) {
+    return SDL_PushEvent(&event)==1 && !me2_window_poll(0);
+}
+static bool test_input_pressed(uint32_t vk) {
+    return (hle_call("user32.dll","GetAsyncKeyState",1,&vk) & 0x8000u)!=0;
+}
+static uint32_t test_input_device(uint32_t guid_word) {
+    uint32_t storage=ghalloc(24,1);
+    uint32_t init[]={0,0x800,0,storage,0};
+    if (hle_call("dinput8.dll","DirectInput8Create",5,init)) return 0;
+    uint32_t di=rd32(storage);
+    if (!di) return 0;
+    wr32(storage+8,guid_word);
+    uint32_t create[]={di,storage+8,storage+4,0};
+    if (rt_call(rt_cur(),rd32(rd32(di)+12),4,create)) return 0;
+    return rd32(storage+4);
+}
+static bool test_input_device_state(uint32_t device, uint32_t size, uint32_t out) {
+    uint32_t args[]={device,size,out};
+    return rt_call(rt_cur(),rd32(rd32(device)+36),3,args)==0;
+}
+static void queue_input_during_release(void *p) {
+    SDL_Event key={.key={.type=SDL_KEYDOWN,.windowID=SDL_GetWindowID(me2_window_sdl()),
+                        .keysym={.scancode=SDL_SCANCODE_SPACE}}};
+    *(bool *)p=SDL_PushEvent(&key)==1;
+}
+static int test_window_input(bool loading) {
+    rt_init();
+    if (loading ? me2_window_open_loading() : me2_window_open()) return 1;
+    uint32_t keyboard=test_input_device(0x6f1d2b61), mouse=test_input_device(0x6f1d2b60);
+    uint32_t state=ghalloc(256,1);
+    if (!keyboard || !mouse) return 14;
+    uint32_t id=SDL_GetWindowID(me2_window_sdl());
+    SDL_Event focus={.window={.type=SDL_WINDOWEVENT,.windowID=id,.event=SDL_WINDOWEVENT_FOCUS_GAINED}};
+    SDL_Event key={.key={.type=SDL_KEYDOWN,.windowID=id,.keysym={.scancode=SDL_SCANCODE_SPACE}}};
+    if (loading) {
+        bool queued=false;
+        me2_window_arm_handoff(queue_input_during_release,&queued);
+        if (!test_input_event(focus) || !test_input_event(key) || test_input_pressed(0x20)) return 2;
+        pthread_t thread;
+        bool acquired=false;
+        if (pthread_create(&thread,NULL,acquire_fixture,&acquired)) return 3;
+        while (!me2_window_test_request_pending()) SDL_Delay(1);
+        if (me2_window_poll(0) || pthread_join(thread,NULL) || !acquired || !queued) return 4;
+        if (!test_input_event(focus) || test_input_pressed(0x20)) {
+            fputs("SDL Space queued during loading teardown reached the guest\n",stderr);
+            return 18;
+        }
+    }
+    if (!test_input_event(focus) || !test_input_event(key) || !test_input_pressed(0x20)) {
+        fputs("SDL Space did not reach guest GetAsyncKeyState\n",stderr);
+        return 5;
+    }
+    if (!test_input_device_state(keyboard,256,state) || rd8(state+0x39)!=0x80) return 15;
+    SDL_Event button={.button={.type=SDL_MOUSEBUTTONDOWN,.windowID=id,.button=SDL_BUTTON_LEFT,.x=100,.y=100}};
+    if (!test_input_event(button) || !test_input_pressed(1)) return 6;
+    if (!test_input_device_state(mouse,16,state) || rd8(state+12)!=0x80) return 16;
+    focus.window.event=SDL_WINDOWEVENT_FOCUS_LOST;
+    if (!test_input_event(focus) || test_input_pressed(1) || test_input_pressed(0x20)) return 7;
+    if (!test_input_device_state(keyboard,256,state) || rd8(state+0x39) ||
+        !test_input_device_state(mouse,16,state) || rd8(state+12)) return 17;
+    focus.window.event=SDL_WINDOWEVENT_FOCUS_GAINED;
+    key.key.repeat=1;
+    if (!test_input_event(focus) || !test_input_event(key) || test_input_pressed(0x20)) return 8;
+    key.key.repeat=0;
+    key.key.windowID=id+1;
+    if (!test_input_event(key) || test_input_pressed(0x20)) return 9;
+    key.key.windowID=id;
+    key.key.keysym.scancode=SDL_SCANCODE_LSHIFT;
+    if (!test_input_event(key) || !test_input_pressed(0x10) || !test_input_pressed(0xa0)) return 10;
+    key.key.keysym.scancode=SDL_SCANCODE_RSHIFT;
+    if (!test_input_event(key) || !test_input_pressed(0xa1)) return 11;
+    key.key.type=SDL_KEYUP;
+    key.key.keysym.scancode=SDL_SCANCODE_LSHIFT;
+    if (!test_input_event(key) || !test_input_pressed(0x10) || test_input_pressed(0xa0)) return 12;
+    key.key.keysym.scancode=SDL_SCANCODE_RSHIFT;
+    if (!test_input_event(key) || test_input_pressed(0x10) || test_input_pressed(0xa1)) return 13;
+    return 0;
+}
+static int test_window_resize_input(void) {
+    if (me2_window_open() || test_window_draw(true)) return 1;
+    SDL_Window *window=me2_window_sdl();
+    uint32_t id=SDL_GetWindowID(window), position=ghalloc(8,1);
+    SDL_Event focus={.window={.type=SDL_WINDOWEVENT,.windowID=id,.event=SDL_WINDOWEVENT_FOCUS_GAINED}};
+    SDL_Event motion={.motion={.type=SDL_MOUSEMOTION,.windowID=id,.x=400,.y=300}};
+    if (!test_input_event(focus) || !test_input_event(motion) ||
+        !T3_U("GetCursorPos",position)) return 2;
+    uint32_t x=rd32(position), y=rd32(position+4);
+    SDL_SetWindowSize(window,1200,600);
+    int w,h;
+    SDL_GetWindowSize(window,&w,&h);
+    if (w!=1200 || h!=600) return 3;
+    SDL_Event resize={.window={.type=SDL_WINDOWEVENT,.windowID=id,.event=SDL_WINDOWEVENT_SIZE_CHANGED}};
+    motion.motion.x=w/2;
+    if (!test_input_event(resize) || !test_input_event(focus) || !test_input_event(motion) ||
+        !T3_U("GetCursorPos",position)) return 4;
+    if (x!=rd32(position) || y!=rd32(position+4)) {
+        fprintf(stderr,"Cursor center moved on resize without another present: %u,%u -> %u,%u\n",
+                x,y,rd32(position),rd32(position+4));
+        return 5;
+    }
+    return 0;
+}
+static bool reject_relative_mouse;
+int __real_SDL_SetRelativeMouseMode(SDL_bool enabled);
+int __wrap_SDL_SetRelativeMouseMode(SDL_bool enabled) {
+    return enabled && reject_relative_mouse ? SDL_SetError("test: relative mouse unsupported")
+                                            : __real_SDL_SetRelativeMouseMode(enabled);
+}
+static int test_window_mouse_mode(void) {
+    rt_init();
+    if (me2_window_open()) return 1;
+    uint32_t guest=T3_U("CreateWindowExW",0,hle_wstr("Fixture"),hle_wstr("Fixture"),0x10000000,
+                        0,0,320,200,0,0,0,0);
+    uint32_t id=SDL_GetWindowID(me2_window_sdl()), position=ghalloc(8,1);
+    if (!guest) return 2;
+    T3_U("ShowCursor",0);
+    reject_relative_mouse=true;
+    SDL_Event gained={.window={.type=SDL_WINDOWEVENT,.windowID=id,.event=SDL_WINDOWEVENT_FOCUS_GAINED}};
+    if (!test_input_event(gained)) return 3;
+    SDL_Event click={.button={.type=SDL_MOUSEBUTTONDOWN,.windowID=id,.button=SDL_BUTTON_LEFT,.x=400,.y=300}};
+    if (!test_input_event(click) || !T3_U("GetCursorPos",position) || rd32(position)!=160 || rd32(position+4)!=100) {
+        fputs("Rejected relative mode did not preserve absolute clicks\n",stderr);
+        return 4;
+    }
+    SDL_Event lost=gained;
+    lost.window.event=SDL_WINDOWEVENT_FOCUS_LOST;
+    reject_relative_mouse=false;
+    click.button.x=600;
+    if (SDL_PushEvent(&lost)!=1 || SDL_PushEvent(&gained)!=1 || !test_input_event(click) ||
+        !SDL_GetRelativeMouseMode() || !T3_U("GetCursorPos",position) || rd32(position)!=160) {
+        fputs("Click after regaining focus used the old mouse mode\n",stderr);
+        return 5;
+    }
+    return 0;
 }
 static unsigned attach_attempts;
 static void rejected_attach(CPU *cpu) { ++attach_attempts; cpu->eax=0; cpu->esp+=16; }
@@ -478,6 +620,7 @@ static int prepare_guest(const Launch *launch) {
         return failure("PhysXLoader.dll","SDK creation export has no corresponding generated code");
     }
     rt_init();
+    me2_audio_install();
     for (unsigned i=0;i<STARTUP_MODULES;i++)
         me2_exclude_vmem_image(modules[i].module.base,modules[i].module.size);
     if (!me2_register_system_modules()) return failure("system DLLs","HLE registration failed");
@@ -573,6 +716,17 @@ static int start_guest_thread(pthread_t *thread, void *(*run)(void *), void *con
     return err;
 }
 
+/* timeout/watchdog: `timeout` kills us with SIGTERM, so a run that stops making progress ends without any state. Dump
+ * every guest thread (start routine, ESP, stack bounds and the return addresses on the stack) and the HLE counters so
+ * the log says where each thread is blocked. Diagnostics only: the process still exits with the timeout status. */
+static void on_terminate(int sig) {
+    fprintf(stderr,"[me2] signal %d: guest thread state at termination\n",sig);
+    hle_thread_stall_dump();
+    hle_report();
+    fflush(NULL);
+    _Exit(124);
+}
+
 static int combined_window(Launch launch, const char *wpk, const char *wav, const char *font,
                            bool close_after_error) {
     const char *why=me2_window_open_loading();
@@ -630,6 +784,10 @@ int main(int argc, char **argv) {
     if ((argc==3 || argc==4) && !strcmp(argv[1],"--test-compat"))
         return test_compat(argv[2],argc==4 ? argv[3] : NULL);
     if (argc==2 && !strcmp(argv[1],"--test-window-cancel-handoff")) return test_window_cancel_handoff();
+    if (argc==2 && !strcmp(argv[1],"--test-window-input")) return test_window_input(false);
+    if (argc==2 && !strcmp(argv[1],"--test-loading-window-input")) return test_window_input(true);
+    if (argc==2 && !strcmp(argv[1],"--test-window-resize-input")) return test_window_resize_input();
+    if (argc==2 && !strcmp(argv[1],"--test-window-mouse-mode")) return test_window_mouse_mode();
     if ((argc==2 || argc==5) && !strcmp(argv[1],"--test-window-handoff"))
         return argc==2 ? test_window_handoff(NULL,NULL,NULL,true) : test_window_handoff(argv[2],argv[3],argv[4],true);
     if (argc==2 && !strcmp(argv[1],"--test-window-no-handoff")) return test_window_handoff(NULL,NULL,NULL,false);
@@ -697,6 +855,8 @@ int main(int argc, char **argv) {
     if (audit && (verify || window || loading || close_after_error)) goto usage;
     if (!game || !images || !docs || (loading ? (!window || verify || !wpk || !wav || !font) : fd<0)) goto usage;
     signal(SIGPIPE,SIG_IGN);
+    signal(SIGTERM,on_terminate);
+    signal(SIGINT,on_terminate);
     startup_events_fd(fd);
     Launch launch={game,docs,images,verify,audit};
     if (loading) return combined_window(launch,wpk,wav,font,close_after_error);

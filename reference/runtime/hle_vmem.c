@@ -94,13 +94,17 @@ uint32_t hle_vmem_alloc(uint32_t addr, uint32_t size, uint32_t type) {
     return r;
 }
 int hle_vmem_free(uint32_t addr, uint32_t size, uint32_t type) {
+    static int noreuse = -1; if (noreuse < 0) noreuse = getenv("ME1_VMEM_NOREUSE") != NULL;  /* debugging use-after-free */
     pthread_mutex_lock(&g_vm_mx); vm_init();
     int i = res_find(addr), ok = 0;
     if (i >= 0) {
         Res* q = &g_res[i];
         if (type & 0x8000u) {          /* MEM_RELEASE: whole reservation, size must be 0 */
             if (addr == q->base) {
-                host_release(q->base, q->size); give_back(q->base, q->base + q->size); g_reserved -= q->size;
+                host_release(q->base, q->size);
+                if (noreuse) fprintf(stderr, "[vmem] noreuse: released [%08x, %08x) kept out of the free list\n", q->base, q->base + q->size);
+                else give_back(q->base, q->base + q->size);
+                g_reserved -= q->size;
                 memmove(q, q + 1, (g_nres - i - 1) * sizeof(Res)); g_nres--; ok = 1;
             }
         } else if (type & 0x4000u) {   /* MEM_DECOMMIT */

@@ -111,6 +111,7 @@ static const uint32_t explicit_exit_entry = 0x35000400;
 static const uint32_t detach_dllmain_entry = 0x35000500;
 static const uint32_t normal_exit_entry = 0x35000600;
 static const uint32_t nested_dllmain_entry = 0x35001100;
+static const uint32_t nested_dll_base = 0x35001000;
 static pthread_barrier_t exit_barrier;
 static pthread_barrier_t detach_barrier;
 static _Thread_local int announce_detach_wait;
@@ -124,6 +125,13 @@ int __wrap_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
            guest wait releases it, so TerminateThread cannot beat wait entry. */
         int result = pthread_barrier_wait(&detach_barrier);
         CHECK(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD);
+        if (!detach_load_name) {
+            /* Reacquire only after cancellation and SetEvent have both run. */
+            CHECK(!pthread_mutex_unlock(mutex));
+            result = pthread_barrier_wait(&detach_barrier);
+            CHECK(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD);
+            return pthread_mutex_lock(mutex);
+        }
     }
     return __real_pthread_cond_wait(cond,mutex);
 }
@@ -234,14 +242,30 @@ static void check_terminate_during_detach(uint32_t module, bool nested) {
     uint32_t terminate[] = {thread, 0xabcdef98};
     check_exit_status(thread,output,0x103);
     CHECK(kernel("TerminateThread",2,terminate));
+    if (!nested) {
+        CHECK(kernel("SetEvent",1,&detach_event));
+        result = pthread_barrier_wait(&detach_barrier);
+        CHECK(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD);
+    }
     uint32_t wait[] = {thread, 3000};
     uint32_t waited = kernel("WaitForSingleObject",2,wait);
     fprintf(stderr,"Cancelled DLL_THREAD_DETACH wait: %u\n",waited);
     CHECK(waited == 0);
+    if (!nested) {
+        uint32_t event_wait[] = {detach_event, 0};
+        CHECK(kernel("WaitForSingleObject",2,event_wait) == 0);
+        CHECK(kernel("WaitForSingleObject",2,event_wait) == 258);
+    }
     check_exit_status(thread,output,create[3]);
     uint32_t ntdll = gstrdup("ntdll.dll");
     CHECK(kernel("LoadLibraryA",1,&ntdll) == module);
-    if (nested) CHECK(!kernel("LoadLibraryA",1,&detach_load_name));
+    if (nested) {
+        uint32_t wide_name = hle_wstr("ntdll-nested-fixture.dll");
+        CHECK(!kernel("LoadLibraryA",1,&detach_load_name));
+        CHECK(!kernel("GetModuleHandleA",1,&detach_load_name));
+        CHECK(!kernel("GetModuleHandleW",1,&wide_name));
+        CHECK(!proc(nested_dll_base, "FixtureExport", 0));
+    }
     fprintf(stderr,"Loader progressed after DLL_THREAD_DETACH cancellation%s\n",
             nested ? " and rejected the interrupted nested process attach" : "");
     CHECK(kernel("CloseHandle",1,&thread) && kernel("CloseHandle",1,&detach_event));
@@ -380,12 +404,14 @@ int main(int argc, char **argv) {
                              .funcs=funcs, .nfuncs=sizeof funcs/sizeof *funcs,
                              .imports=imports, .nimports=2, .exports=exports};
     static const FuncEntry nested_funcs[] = {{nested_dllmain_entry, nested_dllmain, 0}};
-    static Module nested_fixture = {.name="ntdll-nested-fixture.dll", .base=0x35001000, .size=4096,
+    static const ExportEntry nested_exports[] = {{"FixtureExport", nested_dllmain_entry}, {0}};
+    static Module nested_fixture = {.name="ntdll-nested-fixture.dll", .base=nested_dll_base, .size=4096,
                                     .entry=nested_dllmain_entry, .funcs=nested_funcs, .nfuncs=1,
-                                    .exports=exports};
+                                    .exports=nested_exports};
     load_fixture(&fixture,argv[2]);
     CHECK(hle_dll_attach(&fixture));
     load_fixture(&nested_fixture,argv[2]);
+    CHECK(proc(nested_dll_base, "FixtureExport", 0) == nested_dllmain_entry);
     uint32_t unwind = proc(module, "RtlUnwind", 0);
     CHECK(unwind == hle_resolve_impl("ntdll.dll", "RtlUnwind"));
     CHECK(rd32(fixture.base) == unwind && rd32(fixture.base+4) == query_entry);

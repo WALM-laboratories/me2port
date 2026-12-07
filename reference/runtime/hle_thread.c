@@ -75,6 +75,32 @@ static int g_thr_trace = 1;
 static unsigned g_nthreads_started;
 
 static GThread* self_thread(void) { return t_self ? t_self : &g_main; }
+/* fault report: every guest thread's stack bounds and free space. Guest stacks are plain guest heap blocks (no guard
+ * page), so an overrun silently scribbles the neighbouring allocation instead of raising an access violation.
+ * verbose (stall/timeout dump): also list the module-relative return addresses found on each thread's stack, so a
+ * blocked thread shows the guest call chain even though its registers were not captured at an instruction boundary. */
+static void thread_dump(int verbose) {
+    fprintf(stderr, "  guest threads (guest stacks have no guard page):\n");
+    int n = 0;
+    for (GThread* t = g_threads; t && n < 64; t = t->next, n++) {
+        uint32_t esp = t->is_main ? g_cpu.esp : t->cpu.esp;
+        uint32_t top = t->teb ? rd32(t->teb + 4) : 0, lim = t->teb ? rd32(t->teb + 8) : 0;
+        fprintf(stderr, "    tid %-5u%s start %08x param %08x esp %08x stack [%08x,%08x) used %#x free %#x%s%s\n",
+                t->tid, t->is_main ? " main" : "     ", t->start, t->param, esp, lim, top,
+                top > esp ? top - esp : 0u, esp > lim ? esp - lim : 0u,
+                (lim && esp < lim) ? "  *** below the stack limit ***" : "",
+                (t == self_thread()) ? "  <- faulting thread" : "");
+        if (!verbose || !top || esp >= top) continue;
+        fprintf(stderr, "      stack:");
+        for (unsigned i = 0, k = 0; i < 2048 && k < 10 && esp + 4u * i < top; i++) {
+            uint32_t v = rd32(esp + 4u * i); Module* m = rt_module_at(v);
+            if (m && v - m->base >= 0x1000) { fprintf(stderr, "%s%s+%x", k % 5 ? " " : "\n        ", m->name, v - m->base); k++; }
+        }
+        fprintf(stderr, "\n");
+    }
+}
+void hle_thread_fault_dump(void) { thread_dump(0); }
+void hle_thread_stall_dump(void) { thread_dump(1); }
 static uint32_t cur_tid(CPU* c) { return rd32(c->fs_base + 0x24); }
 static unsigned g_kgen;   /* v1.2.1: bumped by every kwake (g_kmx held): hle_wait's spin (GEARMASS spin 2) sees a wake-up */
 static void kwake(void) { __atomic_add_fetch(&g_kgen, 1, __ATOMIC_RELEASE); pthread_cond_broadcast(&g_kcv); }
